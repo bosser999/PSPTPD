@@ -1,39 +1,274 @@
 import os
 import json
-from datetime import datetime
 
-import requests
 import pandas as pd
+import requests
 import yfinance as yf
 
 TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 STATE_FILE = "sent_signals.json"
+NY = "America/New_York"
+AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 
-# ชื่อ -> สัญลักษณ์ใน yfinance
-SYMBOLS = {
-    "EURUSD": "EURUSD=X",
-    "GBPUSD": "GBPUSD=X",
-    "XAUUSD": "GC=F",
-    "XAGUSD": "SI=F",
-}
+# ===== ตั้งค่า =====
+H4_ANCHORS = [2]   # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง (01/05/09 NY), ใส่ [2, 1] ถ้าต้องการทั้งสองชุด
+PSP_TFS = ["M3", "M4", "M5", "M6", "M10", "M15", "M20", "M30", "M45", "H1"]
 
-# คู่หลัก -> คู่เปรียบเทียบ
-PAIRS = {
-    "EURUSD": "GBPUSD",
-    "GBPUSD": "EURUSD",
-    "XAUUSD": "XAGUSD",
-    "XAGUSD": "XAUUSD",
-}
+RAW_SYMS = {"XAUUSD": "XAUUSD=X", "XAGUSD": "XAGUSD=X", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
+DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
+ASSETS = ["XAUUSD", "XAGUSD", "XAUGBP", "XAUEUR"]
+PEER = {"XAUUSD": "XAGUSD", "XAGUSD": "XAUUSD", "XAUGBP": "XAUEUR", "XAUEUR": "XAUGBP"}
 
-# ทามเฟรม -> (interval ของ yfinance, resample ถ้าต้องสร้างเอง)
-TIMEFRAMES = {
-    "M5": ("5m", None),
-    "M15": ("15m", None),
-    "H1": ("60m", None),
-    "H4": ("60m", "4h"),
-    "D1": ("1d", None),
-}
+# (HTF, LTF) สำหรับ CRT -> TBS
+PAIRS_HTF_LTF = [("W1", "H4"), ("D1", "H1"), ("H4", "M5"), ("H1", "M1")]
+
+
+def expand(name):
+    return [f"H4_{a}" for a in H4_ANCHORS] if name == "H4" else [name]
+
+
+PAIRS = [(h, l) for htf, ltf in PAIRS_HTF_LTF for h in expand(htf) for l in expand(ltf)]
+
+
+def tf_minutes(tf):
+    if tf.startswith("H4"):
+        return 240
+    if tf == "D1":
+        return 1440
+    if tf == "W1":
+        return 10080
+    if tf.startswith("H"):
+        return int(tf[1:]) * 60
+    return int(tf[1:])
+
+
+# ===== ข้อมูล =====
+def clean(df):
+    if df is None or df.empty:
+        return None
+    if isinstance(df.columns, pd.MultiIndex):
+        df.columns = df.columns.get_level_values(0)
+    df = df[["Open", "High", "Low", "Close"]].dropna()
+    df.columns = ["open", "high", "low", "close"]
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    else:
+        df.index = df.index.tz_convert("UTC")
+    return df.sort_index()
+
+
+def fetch(sym, interval, period):
+    try:
+        df = yf.download(sym, period=period, interval=interval, progress=False, auto_adjust=False)
+        return clean(df)
+    except Exception as e:
+        print("fetch error", sym, interval, e)
+        return None
+
+
+def resample_fixed(m1, minutes):
+    return m1.resample(f"{minutes}min", label="left", closed="left").agg(AGG).dropna()
+
+
+def resample_h4(m1, anchor):
+    # แท่ง H4 ตามเวลา NY จริง (ปรับตามเวลาออมแสงอัตโนมัติ)
+    local = m1.copy()
+    local.index = m1.index.tz_convert(NY).tz_localize(None)
+    delta = pd.Timedelta(hours=anchor)
+    bucket = (local.index - delta).floor("4h") + delta
+    g = local.groupby(bucket).agg(AGG).dropna()
+    idx = g.index.tz_localize(NY, ambiguous="NaT", nonexistent="shift_forward")
+    ok = ~idx.isna()
+    g = g[ok]
+    g.index = idx[ok].tz_convert("UTC")
+    return g
+
+
+def make_series(raw):
+    m1 = raw.get("m1")
+    if m1 is None:
+        return None
+    s = {"M1": m1, "H1": resample_fixed(m1, 60)}
+    for tf in PSP_TFS:
+        s[tf] = resample_fixed(m1, tf_minutes(tf))
+    for a in H4_ANCHORS:
+        s[f"H4_{a}"] = resample_h4(m1, a)
+    s["D1"] = raw.get("d1")
+    s["W1"] = raw.get("w1")
+    return s
+
+
+def ratio(a, b):
+    # ประมาณ high/low ของคู่ที่คำนวณ (ไม่ใช่ค่าจริงของโบรกเกอร์)
+    if a is None or b is None:
+        return None
+    idx = a.index.intersection(b.index)
+    a, b = a.loc[idx], b.loc[idx]
+    return pd.DataFrame({
+        "open": a["open"] / b["open"],
+        "high": a["high"] / b["low"],
+        "low": a["low"] / b["high"],
+        "close": a["close"] / b["close"],
+    }, index=idx)
+
+
+def load_all():
+    raw = {}
+    for name, sym in RAW_SYMS.items():
+        raw[name] = {"m1": fetch(sym, "1m", "7d"), "d1": fetch(sym, "1d", "2y"), "w1": fetch(sym, "1wk", "5y")}
+        n = 0 if raw[name]["m1"] is None else len(raw[name]["m1"])
+        print(name, "m1 rows:", n)
+    series = {}
+    for name in ("XAUUSD", "XAGUSD"):
+        series[name] = make_series(raw[name])
+    for name, (a, b) in DERIVED.items():
+        r = {k: ratio(raw[a][k], raw[b][k]) for k in ("m1", "d1", "w1")}
+        series[name] = make_series(r)
+    return series
+
+
+def split(df, tf, now):
+    # คืน (แท่งที่ปิดแล้ว, แท่งที่กำลังวิ่ง, เวลาเริ่มของแท่งที่กำลังวิ่ง)
+    ends = df.index + pd.Timedelta(minutes=tf_minutes(tf))
+    done = df[ends <= now]
+    live = df[ends > now]
+    if len(live) == 0:
+        return done, None, None
+    return done, live.iloc[-1], live.index[-1]
+
+
+# ===== ตรรกะ =====
+def crt_dir(c1, c2):
+    if c2["low"] < c1["low"] and c1["low"] < c2["close"] <= c1["high"]:
+        return "BULL"
+    if c2["high"] > c1["high"] and c1["low"] <= c2["close"] < c1["high"]:
+        return "BEAR"
+    return None
+
+
+def color(r):
+    if r["close"] > r["open"]:
+        return 1
+    if r["close"] < r["open"]:
+        return -1
+    return 0
+
+
+def fmt(t):
+    return t.strftime("%Y-%m-%d %H:%M UTC")
+
+
+def dir_th(d):
+    return "ขาขึ้น" if d == "BULL" else "ขาลง"
+
+
+def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
+    # เฟส C2: หา TBS และการคอนเฟิร์มระหว่างที่ C2 ยังวิ่ง
+    out = []
+    crh, crl = c1["high"], c1["low"]
+    mid = (crh + crl) / 2
+    out.append((
+        f"CRT|{asset}|{htf}|{c2_start}|{d}",
+        f"🔔 CRT {htf} | {asset} | {dir_th(d)}\nC2 เริ่ม: {fmt(c2_start)}\nCRH: {crh:.2f}\nCRL: {crl:.2f}\n50%: {mid:.2f}",
+    ))
+
+    win = ldone[(ldone.index >= c2_start) & (ldone.index < c2_end)]
+    rows = [(t, r, True) for t, r in win.iterrows()]
+    if lform is not None and c2_start <= lstart < c2_end:
+        rows.append((lstart, lform, False))
+
+    for i, (t, r, _) in enumerate(rows):
+        body_hi = max(r["open"], r["close"])
+        body_lo = min(r["open"], r["close"])
+        is_tbs = (d == "BEAR" and body_hi > crh) or (d == "BULL" and body_lo < crl)
+        if not is_tbs:
+            continue
+        out.append((
+            f"TBS|{asset}|{htf}|{ltf}|{t}|{d}",
+            f"⚡ TBS {ltf} | {asset} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nราคาเปิดแท่ง TBS: {r['open']:.2f}",
+        ))
+        # คอนเฟิร์ม #1: แท่งที่ปิดแล้วปิดทับราคาเปิดของแท่ง TBS
+        for t2, r2, done2 in rows[i + 1:]:
+            if not done2:
+                continue
+            if (d == "BEAR" and r2["close"] < r["open"]) or (d == "BULL" and r2["close"] > r["open"]):
+                out.append((
+                    f"CONF|{asset}|{htf}|{ltf}|{t}|{d}",
+                    f"✅ คอนเฟิร์ม #1 | {asset} {ltf} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nปิดที่ {r2['close']:.2f} (แท่ง {fmt(t2)})",
+                ))
+                break
+    return out
+
+
+def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
+    # เฟส C3: หา PSP+TPD ระหว่างที่ C3 ของ HTF ยังวิ่ง
+    out = []
+    crh, crl = c1p["high"], c1p["low"]
+    mid = (crh + crl) / 2
+    peer = PEER[asset]
+    for tf in PSP_TFS:
+        if S.get(tf) is None or P.get(tf) is None:
+            continue
+        ldone, lform, lstart = split(S[tf], tf, now)
+        if lform is None or len(ldone) < 2:
+            continue
+        if not (c3_start <= lstart < c3_end):
+            continue
+        c1 = ldone.iloc[-2]
+        c2 = ldone.iloc[-1]
+        t2 = ldone.index[-1]
+
+        # TPD: open ของ C3 (แท่งที่กำลังวิ่ง) เทียบ close ของ C1
+        if lform["open"] > c1["close"]:
+            tpd = "BULL"
+        elif lform["open"] < c1["close"]:
+            tpd = "BEAR"
+        else:
+            continue
+        if tpd != d:
+            continue
+
+        # PSP: C2 ของสองคู่ปิดคนละสี
+        pdone, _, _ = split(P[tf], tf, now)
+        if t2 not in pdone.index:
+            continue
+        p2 = pdone.loc[t2]
+        if color(c2) * color(p2) != -1:
+            continue
+
+        out.append((
+            f"PSP|{asset}|{htf}|{c3_start}|{tf}|{d}",
+            f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\n50%: {mid:.2f}\nCRH: {crh:.2f} | CRL: {crl:.2f}",
+        ))
+    return out
+
+
+def scan_pair(asset, S, P, htf, ltf, now):
+    out = []
+    if S.get(htf) is None or S.get(ltf) is None:
+        return out
+    hdone, hform, hstart = split(S[htf], htf, now)
+    if hform is None or len(hdone) < 2:
+        return out
+    hend = hstart + pd.Timedelta(minutes=tf_minutes(htf))
+    ldone, lform, lstart = split(S[ltf], ltf, now)
+
+    # เฟส C2: แท่ง HTF ที่กำลังวิ่งคือ C2
+    d = crt_dir(hdone.iloc[-1], hform)
+    if d:
+        out += crt_c2(asset, htf, ltf, d, hdone.iloc[-1], hstart, hend, ldone, lform, lstart)
+
+    # เฟส C3: C2 ปิดแล้ว แท่งที่กำลังวิ่งคือ C3
+    c1p, c2p = hdone.iloc[-2], hdone.iloc[-1]
+    dp = crt_dir(c1p, c2p)
+    if dp:
+        out.append((
+            f"CRT|{asset}|{htf}|{hdone.index[-1]}|{dp}",
+            f"🔔 CRT {htf} | {asset} | {dir_th(dp)} (C2 ปิดแล้ว)",
+        ))
+        out += psp_c3(asset, htf, dp, c1p, hstart, hend, S, P, now)
+    return out
 
 
 def send_telegram(text):
@@ -43,94 +278,46 @@ def send_telegram(text):
         print("Telegram error:", r.text)
 
 
-def load(name, tf_name):
-    interval, resample = TIMEFRAMES[tf_name]
-    period = "1y" if interval == "1d" else "60d"
-    df = yf.download(SYMBOLS[name], period=period, interval=interval,
-                     progress=False, auto_adjust=False)
-    if df is None or df.empty:
-        return None
-    if isinstance(df.columns, pd.MultiIndex):
-        df.columns = df.columns.get_level_values(0)
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    df.columns = ["open", "high", "low", "close"]
-    if resample:
-        df = df.resample(resample).agg(
-            {"open": "first", "high": "max", "low": "min", "close": "last"}
-        ).dropna()
-    # ตัดแท่งที่กำลังวิ่งทิ้ง เหลือเฉพาะแท่งที่ปิดแล้ว
-    return df.iloc[:-1]
-
-
-def color(bar):
-    if bar["close"] > bar["open"]:
-        return 1
-    if bar["close"] < bar["open"]:
-        return -1
-    return 0
-
-
-def check_signal(sym, comp, tf_name):
-    a = load(sym, tf_name)
-    b = load(comp, tf_name)
-    if a is None or b is None or len(a) < 3 or len(b) < 2:
-        return None
-
-    c1 = a.iloc[-3]   # C1
-    c2 = a.iloc[-2]   # C2
-    c3 = a.iloc[-1]   # C3 (แท่งที่ปิดล่าสุด)
-    comp_c2 = b.iloc[-2]
-
-    # PSP: C2 ของสองคู่ปิดคนละสี
-    if color(c2) * color(comp_c2) != -1:
-        return None
-
-    # TPD: open ของ C3 เทียบกับ close ของ C1
-    if c3["open"] > c1["close"]:
-        direction = "ขึ้น"
-    elif c3["open"] < c1["close"]:
-        direction = "ลง"
-    else:
-        return None
-
-    return direction, str(a.index[-1])
-
-
 def main():
     if not TG_TOKEN or not TG_CHAT_ID:
         raise SystemExit("ยังไม่ได้ตั้งค่า TG_TOKEN และ TG_CHAT_ID")
 
-    sent = set(json.load(open(STATE_FILE))) if os.path.exists(STATE_FILE) else set()
+    now = pd.Timestamp.now(tz="UTC")
+    first_run = not os.path.exists(STATE_FILE)
+    sent_list = [] if first_run else json.load(open(STATE_FILE))
+    sent = set(sent_list)
 
-    for sym, comp in PAIRS.items():
-        for tf_name in TIMEFRAMES:
+    series = load_all()
+    candidates = []
+    for asset in ASSETS:
+        S = series.get(asset)
+        P = series.get(PEER[asset])
+        if S is None or P is None:
+            print("ไม่มีข้อมูล:", asset)
+            continue
+        for htf, ltf in PAIRS:
             try:
-                result = check_signal(sym, comp, tf_name)
+                candidates += scan_pair(asset, S, P, htf, ltf, now)
             except Exception as e:
-                print(f"error {sym} {tf_name}: {e}")
-                continue
-            if result is None:
-                continue
+                print("error", asset, htf, ltf, e)
 
-            direction, bar_time = result
-            key = f"{sym}|{tf_name}|{bar_time}|{direction}"
-            if key in sent:
-                continue
-            sent.add(key)
+    new_msgs = []
+    for key, msg in candidates:
+        if key in sent:
+            continue
+        sent.add(key)
+        sent_list.append(key)
+        new_msgs.append(msg)
 
-            msg = (
-                f"🔔 PSP + TPD\n"
-                f"คู่: {sym} (เทียบกับ {comp})\n"
-                f"ทามเฟรม: {tf_name}\n"
-                f"ทิศทาง TPD: {direction}\n"
-                f"แท่ง C3: {bar_time}"
-            )
+    if first_run:
+        print(f"รอบแรก: บันทึก {len(new_msgs)} สัญญาณโดยไม่ส่ง")
+    else:
+        for msg in new_msgs:
             send_telegram(msg)
             print(msg.replace("\n", " | "))
 
-    # เก็บไว้แค่ 500 รายการล่าสุด กันไฟล์ใหญ่
     with open(STATE_FILE, "w") as f:
-        json.dump(sorted(sent)[-500:], f)
+        json.dump(sent_list[-2000:], f)
 
 
 if __name__ == "__main__":
