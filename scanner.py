@@ -15,10 +15,10 @@ AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 H4_ANCHORS = [2]   # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง (01/05/09 NY), ใส่ [2, 1] ถ้าต้องการทั้งสองชุด
 PSP_TFS = ["M3", "M4", "M5", "M6", "M10", "M15", "M20", "M30", "M45", "H1"]
 
-RAW_SYMS = {"XAUUSD": "XAUUSD=X", "XAGUSD": "XAGUSD=X", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
 DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
 PEER = {"XAUUSD": "XAGUSD", "XAGUSD": "XAUUSD", "XAUGBP": "XAUEUR", "XAUEUR": "XAUGBP"}
+ASSETS = ["XAUUSD", "XAGUSD", "XAUGBP", "XAUEUR"]
 
 # (HTF, LTF) สำหรับ CRT -> TBS
 PAIRS_HTF_LTF = [("W1", "H4"), ("D1", "H1"), ("H4", "M5"), ("H1", "M1")]
