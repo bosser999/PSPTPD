@@ -32,3 +32,4 @@ jobs:
           git add sent_signals.json
           git commit -m "update state" || echo "no changes"
           git push
+          # touch
