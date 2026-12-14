@@ -8,11 +8,12 @@ import yfinance as yf
 TG_TOKEN = os.getenv("TG_TOKEN")
 TG_CHAT_ID = os.getenv("TG_CHAT_ID")
 STATE_FILE = "sent_signals.json"
+ACTIVE_FILE = "active_crt.json"
 NY = "America/New_York"
 AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 
 # ===== ตั้งค่า =====
-MODE_CRT = True          # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
+MODE_CRT = False         # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
 MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
 FRESH_MINUTES = 10       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
 H4_ANCHORS = [2]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
@@ -23,6 +24,9 @@ DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
 ASSETS = ["XAUUSD", "XAGUSD", "XAUGBP", "XAUEUR"]
 PEER = {"XAUUSD": "XAGUSD", "XAGUSD": "XAUUSD", "XAUGBP": "XAUEUR", "XAUEUR": "XAUGBP"}
 PAIRS_HTF_LTF = [("W1", "H4"), ("D1", "H1"), ("H4", "M5"), ("H1", "M1")]
+
+REGISTER = []    # CRT H4 ใหม่ที่รอนำเข้า active
+ACTIVE_NOW = []  # CRT ที่ค้างอยู่ ใช้แสดงในข้อความ PSP
 
 
 def expand(name):
@@ -153,6 +157,109 @@ def dir_th(d):
     return "ขาขึ้น" if d == "BULL" else "ขาลง"
 
 
+def ctx_line(asset):
+    items = [x for x in ACTIVE_NOW if x["asset"] == asset]
+    if not items:
+        return ""
+    parts = [f"{x['htf']} {dir_th(x['dir'])}" for x in items]
+    return "\nCRT ค้างอยู่: " + ", ".join(parts)
+
+
+# ===== CRT H4 ที่ค้างอยู่ =====
+def crt_dir(c1, c2):
+    if c2["low"] < c1["low"] and c1["low"] < c2["close"] <= c1["high"]:
+        return "BULL"
+    if c2["high"] > c1["high"] and c1["low"] <= c2["close"] < c1["high"]:
+        return "BEAR"
+    return None
+
+
+def load_active():
+    if os.path.exists(ACTIVE_FILE):
+        return json.load(open(ACTIVE_FILE))
+    return []
+
+
+def save_active(items):
+    with open(ACTIVE_FILE, "w") as f:
+        json.dump(items, f, ensure_ascii=False)
+
+
+def track_h4(asset, S, now):
+    out = []
+    for a in H4_ANCHORS:
+        htf = f"H4_{a}"
+        if S.get(htf) is None:
+            continue
+        hdone, hform, hstart = split(S[htf], htf, now)
+        if hform is None or len(hdone) < 2:
+            continue
+        c1p, c2p = hdone.iloc[-2], hdone.iloc[-1]
+        dp = crt_dir(c1p, c2p)
+        if not dp:
+            continue
+        c2_start = hdone.index[-1]
+        key = f"ACT|{asset}|{htf}|{c2_start.isoformat()}"
+        REGISTER.append({
+            "key": key,
+            "asset": asset,
+            "htf": htf,
+            "dir": dp,
+            "crh": float(c1p["high"]),
+            "crl": float(c1p["low"]),
+            "c2_end": hstart.isoformat(),
+        })
+        out.append((
+            f"CRT|{asset}|{htf}|{c2_start}|{dp}",
+            f"🔔 CRT {htf} | {asset} | {dir_th(dp)}\nC2 ปิดแล้ว เริ่ม: {fmt(c2_start)}",
+            hstart,
+        ))
+    return out
+
+
+def merge_registered(active):
+    keys = {x["key"] for x in active}
+    for r in REGISTER:
+        if r["key"] in keys:
+            continue
+        active.append(r)
+        keys.add(r["key"])
+    REGISTER.clear()
+
+
+def check_touches(active, series, now):
+    out = []
+    keep = []
+    for item in active:
+        S = series.get(item["asset"])
+        m1 = S.get("M1") if S else None
+        if m1 is None:
+            keep.append(item)
+            continue
+        c2_end = pd.Timestamp(item["c2_end"])
+        bars = m1[m1.index >= c2_end]
+        if len(bars) == 0:
+            keep.append(item)
+            continue
+        cand = []
+        hi = bars[bars["high"] >= item["crh"]]
+        lo = bars[bars["low"] <= item["crl"]]
+        if len(hi):
+            cand.append((hi.index[0], "CRH"))
+        if len(lo):
+            cand.append((lo.index[0], "CRL"))
+        if not cand:
+            keep.append(item)
+            continue
+        t, side = min(cand, key=lambda x: x[0])
+        msg = (
+            f"🎯 ไส้ชน {side} | {item['asset']} CRT {item['htf']} {dir_th(item['dir'])} จบอายุแล้ว\n"
+            f"เวลาที่ชน: {fmt(t)}"
+        )
+        out.append((f"TOUCH|{item['key']}", msg, t))
+    return out, keep
+
+
 # ===== โหมด PSP+TPD ทั้งวัน =====
 def scan_psp_all(asset, S, P, now):
     out = []
@@ -183,20 +290,13 @@ def scan_psp_all(asset, S, P, now):
             f"ทิศทาง TPD: {dir_th(tpd)}\n"
             f"C2 ปิด: {fmt(c2_t)}\n"
             f"C3 เปิด: {fmt(lstart)}"
+            + ctx_line(asset)
         )
         out.append((key, msg, lstart))
     return out
 
 
 # ===== โหมด CRT (ของเดิม) =====
-def crt_dir(c1, c2):
-    if c2["low"] < c1["low"] and c1["low"] < c2["close"] <= c1["high"]:
-        return "BULL"
-    if c2["high"] > c1["high"] and c1["low"] <= c2["close"] < c1["high"]:
-        return "BEAR"
-    return None
-
-
 def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
     out = []
     crh, crl = c1["high"], c1["low"]
@@ -264,7 +364,8 @@ def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
             continue
         out.append((
             f"PSP|{asset}|{htf}|{c3_start}|{tf}|{d}",
-            f"🎯 PSP+TPD ใน C3 HTF | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\nC3 HTF เริ่ม: {fmt(c3_start)}",
+            f"🎯 PSP+TPD ใน C3 HTF | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\nC3 HTF เริ่ม: {fmt(c3_start)}"
+            + ctx_line(asset),
             lstart,
         ))
     return out
@@ -305,6 +406,7 @@ def send_telegram(text):
 
 
 def main():
+    global ACTIVE_NOW
     if not TG_TOKEN or not TG_CHAT_ID:
         raise SystemExit("ยังไม่ได้ตั้งค่า TG_TOKEN และ TG_CHAT_ID")
 
@@ -312,6 +414,9 @@ def main():
     first_run = not os.path.exists(STATE_FILE)
     sent_list = [] if first_run else json.load(open(STATE_FILE))
     sent = set(sent_list)
+
+    active = load_active()
+    ACTIVE_NOW = active
 
     series = load_all()
     candidates = []
@@ -321,6 +426,11 @@ def main():
         if S is None or P is None:
             print("ไม่มีข้อมูล:", asset)
             continue
+
+        try:
+            candidates += track_h4(asset, S, now)
+        except Exception as e:
+            print("error track_h4", asset, e)
 
         if MODE_PSP_ALL:
             try:
@@ -334,6 +444,10 @@ def main():
                     candidates += scan_pair(asset, S, P, htf, ltf, now)
                 except Exception as e:
                     print("error", asset, htf, ltf, e)
+
+    merge_registered(active)
+    touch_cands, active = check_touches(active, series, now)
+    candidates += touch_cands
 
     to_send = []
     saved = 0
@@ -360,6 +474,7 @@ def main():
         send_telegram(msg)
         print(msg.replace("\n", " | "))
 
+    save_active(active)
     with open(STATE_FILE, "w") as f:
         json.dump(sent_list[-2000:], f)
 
