@@ -12,15 +12,15 @@ NY = "America/New_York"
 AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 
 # ===== ตั้งค่า =====
-H4_ANCHORS = [2]   # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง (01/05/09 NY), ใส่ [2, 1] ถ้าต้องการทั้งสองชุด
+MODE_CRT = True        # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
+MODE_PSP_ALL = True    # โหมด PSP+TPD ทั้งวัน
+H4_ANCHORS = [2]       # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
 PSP_TFS = ["M3", "M4", "M5", "M6", "M10", "M15", "M20", "M30", "M45", "H1"]
 
-DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
-PEER = {"XAUUSD": "XAGUSD", "XAGUSD": "XAUUSD", "XAUGBP": "XAUEUR", "XAUEUR": "XAUGBP"}
+DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
 ASSETS = ["XAUUSD", "XAGUSD", "XAUGBP", "XAUEUR"]
-
-# (HTF, LTF) สำหรับ CRT -> TBS
+PEER = {"XAUUSD": "XAGUSD", "XAGUSD": "XAUUSD", "XAUGBP": "XAUEUR", "XAUEUR": "XAUGBP"}
 PAIRS_HTF_LTF = [("W1", "H4"), ("D1", "H1"), ("H4", "M5"), ("H1", "M1")]
 
 
@@ -72,7 +72,6 @@ def resample_fixed(m1, minutes):
 
 
 def resample_h4(m1, anchor):
-    # แท่ง H4 ตามเวลา NY จริง (ปรับตามเวลาออมแสงอัตโนมัติ)
     local = m1.copy()
     local.index = m1.index.tz_convert(NY).tz_localize(None)
     delta = pd.Timedelta(hours=anchor)
@@ -100,7 +99,6 @@ def make_series(raw):
 
 
 def ratio(a, b):
-    # ประมาณ high/low ของคู่ที่คำนวณ (ไม่ใช่ค่าจริงของโบรกเกอร์)
     if a is None or b is None:
         return None
     idx = a.index.intersection(b.index)
@@ -129,7 +127,6 @@ def load_all():
 
 
 def split(df, tf, now):
-    # คืน (แท่งที่ปิดแล้ว, แท่งที่กำลังวิ่ง, เวลาเริ่มของแท่งที่กำลังวิ่ง)
     ends = df.index + pd.Timedelta(minutes=tf_minutes(tf))
     done = df[ends <= now]
     live = df[ends > now]
@@ -138,15 +135,7 @@ def split(df, tf, now):
     return done, live.iloc[-1], live.index[-1]
 
 
-# ===== ตรรกะ =====
-def crt_dir(c1, c2):
-    if c2["low"] < c1["low"] and c1["low"] < c2["close"] <= c1["high"]:
-        return "BULL"
-    if c2["high"] > c1["high"] and c1["low"] <= c2["close"] < c1["high"]:
-        return "BEAR"
-    return None
-
-
+# ===== ตรรกะร่วม =====
 def color(r):
     if r["close"] > r["open"]:
         return 1
@@ -156,15 +145,64 @@ def color(r):
 
 
 def fmt(t):
-    return t.strftime("%Y-%m-%d %H:%M UTC")
+    return t.tz_convert("UTC").strftime("%Y-%m-%d %H:%M UTC")
 
 
 def dir_th(d):
     return "ขาขึ้น" if d == "BULL" else "ขาลง"
 
 
+# ===== โหมด PSP+TPD ทั้งวัน =====
+def scan_psp_all(asset, S, P, now):
+    out = []
+    peer = PEER[asset]
+    for tf in PSP_TFS:
+        if S.get(tf) is None or P.get(tf) is None:
+            continue
+        ldone, lform, lstart = split(S[tf], tf, now)
+        if lform is None or len(ldone) < 2:
+            continue
+        c1 = ldone.iloc[-2]
+        c2 = ldone.iloc[-1]
+        c2_t = ldone.index[-1]
+
+        # TPD: open ของ C3 (แท่งที่กำลังวิ่ง) เทียบ close ของ C1
+        if lform["open"] > c1["close"]:
+            tpd = "BULL"
+        elif lform["open"] < c1["close"]:
+            tpd = "BEAR"
+        else:
+            continue
+
+        # PSP: C2 ที่ปิดแล้วของสองคู่ ปิดคนละสี
+        pdone, _, _ = split(P[tf], tf, now)
+        if c2_t not in pdone.index:
+            continue
+        p2 = pdone.loc[c2_t]
+        if color(c2) * color(p2) != -1:
+            continue
+
+        key = f"PSPALL|{asset}|{tf}|{c2_t}|{tpd}"
+        msg = (
+            f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\n"
+            f"ทิศทาง TPD: {dir_th(tpd)}\n"
+            f"C2 ปิด: {fmt(c2_t)}\n"
+            f"C3 เปิด: {fmt(lstart)} ที่ราคา {lform['open']:.2f}"
+        )
+        out.append((key, msg))
+    return out
+
+
+# ===== โหมด CRT (ของเดิม) =====
+def crt_dir(c1, c2):
+    if c2["low"] < c1["low"] and c1["low"] < c2["close"] <= c1["high"]:
+        return "BULL"
+    if c2["high"] > c1["high"] and c1["low"] <= c2["close"] < c1["high"]:
+        return "BEAR"
+    return None
+
+
 def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
-    # เฟส C2: หา TBS และการคอนเฟิร์มระหว่างที่ C2 ยังวิ่ง
     out = []
     crh, crl = c1["high"], c1["low"]
     mid = (crh + crl) / 2
@@ -188,7 +226,6 @@ def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
             f"TBS|{asset}|{htf}|{ltf}|{t}|{d}",
             f"⚡ TBS {ltf} | {asset} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nราคาเปิดแท่ง TBS: {r['open']:.2f}",
         ))
-        # คอนเฟิร์ม #1: แท่งที่ปิดแล้วปิดทับราคาเปิดของแท่ง TBS
         for t2, r2, done2 in rows[i + 1:]:
             if not done2:
                 continue
@@ -202,7 +239,6 @@ def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
 
 
 def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
-    # เฟส C3: หา PSP+TPD ระหว่างที่ C3 ของ HTF ยังวิ่ง
     out = []
     crh, crl = c1p["high"], c1p["low"]
     mid = (crh + crl) / 2
@@ -218,8 +254,6 @@ def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
         c1 = ldone.iloc[-2]
         c2 = ldone.iloc[-1]
         t2 = ldone.index[-1]
-
-        # TPD: open ของ C3 (แท่งที่กำลังวิ่ง) เทียบ close ของ C1
         if lform["open"] > c1["close"]:
             tpd = "BULL"
         elif lform["open"] < c1["close"]:
@@ -228,18 +262,14 @@ def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
             continue
         if tpd != d:
             continue
-
-        # PSP: C2 ของสองคู่ปิดคนละสี
         pdone, _, _ = split(P[tf], tf, now)
         if t2 not in pdone.index:
             continue
-        p2 = pdone.loc[t2]
-        if color(c2) * color(p2) != -1:
+        if color(c2) * color(pdone.loc[t2]) != -1:
             continue
-
         out.append((
             f"PSP|{asset}|{htf}|{c3_start}|{tf}|{d}",
-            f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\n50%: {mid:.2f}\nCRH: {crh:.2f} | CRL: {crl:.2f}",
+            f"🎯 PSP+TPD ใน C3 HTF | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\n50%: {mid:.2f}\nCRH: {crh:.2f} | CRL: {crl:.2f}",
         ))
     return out
 
@@ -254,12 +284,10 @@ def scan_pair(asset, S, P, htf, ltf, now):
     hend = hstart + pd.Timedelta(minutes=tf_minutes(htf))
     ldone, lform, lstart = split(S[ltf], ltf, now)
 
-    # เฟส C2: แท่ง HTF ที่กำลังวิ่งคือ C2
     d = crt_dir(hdone.iloc[-1], hform)
     if d:
         out += crt_c2(asset, htf, ltf, d, hdone.iloc[-1], hstart, hend, ldone, lform, lstart)
 
-    # เฟส C3: C2 ปิดแล้ว แท่งที่กำลังวิ่งคือ C3
     c1p, c2p = hdone.iloc[-2], hdone.iloc[-1]
     dp = crt_dir(c1p, c2p)
     if dp:
@@ -271,6 +299,7 @@ def scan_pair(asset, S, P, htf, ltf, now):
     return out
 
 
+# ===== ส่งข้อความ =====
 def send_telegram(text):
     url = f"https://api.telegram.org/bot{TG_TOKEN}/sendMessage"
     r = requests.post(url, data={"chat_id": TG_CHAT_ID, "text": text}, timeout=10)
@@ -295,11 +324,19 @@ def main():
         if S is None or P is None:
             print("ไม่มีข้อมูล:", asset)
             continue
-        for htf, ltf in PAIRS:
+
+        if MODE_PSP_ALL:
             try:
-                candidates += scan_pair(asset, S, P, htf, ltf, now)
+                candidates += scan_psp_all(asset, S, P, now)
             except Exception as e:
-                print("error", asset, htf, ltf, e)
+                print("error psp_all", asset, e)
+
+        if MODE_CRT:
+            for htf, ltf in PAIRS:
+                try:
+                    candidates += scan_pair(asset, S, P, htf, ltf, now)
+                except Exception as e:
+                    print("error", asset, htf, ltf, e)
 
     new_msgs = []
     for key, msg in candidates:
