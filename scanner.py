@@ -12,9 +12,10 @@ NY = "America/New_York"
 AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 
 # ===== ตั้งค่า =====
-MODE_CRT = True        # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
-MODE_PSP_ALL = True    # โหมด PSP+TPD ทั้งวัน
-H4_ANCHORS = [2]       # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
+MODE_CRT = True          # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
+MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
+FRESH_MINUTES = 10       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
+H4_ANCHORS = [2]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
 PSP_TFS = ["M3", "M4", "M5", "M6", "M10", "M15", "M20", "M30", "M45", "H1"]
 
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
@@ -145,7 +146,7 @@ def color(r):
 
 
 def fmt(t):
-    return t.tz_convert("UTC").strftime("%Y-%m-%d %H:%M UTC")
+    return t.tz_convert("Asia/Bangkok").strftime("%d/%m %H:%M น.")
 
 
 def dir_th(d):
@@ -165,31 +166,25 @@ def scan_psp_all(asset, S, P, now):
         c1 = ldone.iloc[-2]
         c2 = ldone.iloc[-1]
         c2_t = ldone.index[-1]
-
-        # TPD: open ของ C3 (แท่งที่กำลังวิ่ง) เทียบ close ของ C1
         if lform["open"] > c1["close"]:
             tpd = "BULL"
         elif lform["open"] < c1["close"]:
             tpd = "BEAR"
         else:
             continue
-
-        # PSP: C2 ที่ปิดแล้วของสองคู่ ปิดคนละสี
         pdone, _, _ = split(P[tf], tf, now)
         if c2_t not in pdone.index:
             continue
-        p2 = pdone.loc[c2_t]
-        if color(c2) * color(p2) != -1:
+        if color(c2) * color(pdone.loc[c2_t]) != -1:
             continue
-
         key = f"PSPALL|{asset}|{tf}|{c2_t}|{tpd}"
         msg = (
             f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\n"
             f"ทิศทาง TPD: {dir_th(tpd)}\n"
             f"C2 ปิด: {fmt(c2_t)}\n"
-            f"C3 เปิด: {fmt(lstart)} ที่ราคา {lform['open']:.2f}"
+            f"C3 เปิด: {fmt(lstart)}"
         )
-        out.append((key, msg))
+        out.append((key, msg, lstart))
     return out
 
 
@@ -205,10 +200,10 @@ def crt_dir(c1, c2):
 def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
     out = []
     crh, crl = c1["high"], c1["low"]
-    mid = (crh + crl) / 2
     out.append((
         f"CRT|{asset}|{htf}|{c2_start}|{d}",
-        f"🔔 CRT {htf} | {asset} | {dir_th(d)}\nC2 เริ่ม: {fmt(c2_start)}\nCRH: {crh:.2f}\nCRL: {crl:.2f}\n50%: {mid:.2f}",
+        f"🔔 CRT {htf} | {asset} | {dir_th(d)}\nC2 เริ่ม: {fmt(c2_start)}",
+        c2_start,
     ))
 
     win = ldone[(ldone.index >= c2_start) & (ldone.index < c2_end)]
@@ -224,7 +219,8 @@ def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
             continue
         out.append((
             f"TBS|{asset}|{htf}|{ltf}|{t}|{d}",
-            f"⚡ TBS {ltf} | {asset} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nราคาเปิดแท่ง TBS: {r['open']:.2f}",
+            f"⚡ TBS {ltf} | {asset} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}",
+            t,
         ))
         for t2, r2, done2 in rows[i + 1:]:
             if not done2:
@@ -232,7 +228,8 @@ def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
             if (d == "BEAR" and r2["close"] < r["open"]) or (d == "BULL" and r2["close"] > r["open"]):
                 out.append((
                     f"CONF|{asset}|{htf}|{ltf}|{t}|{d}",
-                    f"✅ คอนเฟิร์ม #1 | {asset} {ltf} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nปิดที่ {r2['close']:.2f} (แท่ง {fmt(t2)})",
+                    f"✅ คอนเฟิร์ม #1 | {asset} {ltf} (CRT {htf} {dir_th(d)})\nแท่ง TBS: {fmt(t)}\nแท่งที่ปิดทับ: {fmt(t2)}",
+                    t2 + pd.Timedelta(minutes=tf_minutes(ltf)),
                 ))
                 break
     return out
@@ -240,8 +237,6 @@ def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
 
 def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
     out = []
-    crh, crl = c1p["high"], c1p["low"]
-    mid = (crh + crl) / 2
     peer = PEER[asset]
     for tf in PSP_TFS:
         if S.get(tf) is None or P.get(tf) is None:
@@ -269,7 +264,8 @@ def psp_c3(asset, htf, d, c1p, c3_start, c3_end, S, P, now):
             continue
         out.append((
             f"PSP|{asset}|{htf}|{c3_start}|{tf}|{d}",
-            f"🎯 PSP+TPD ใน C3 HTF | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\n50%: {mid:.2f}\nCRH: {crh:.2f} | CRL: {crl:.2f}",
+            f"🎯 PSP+TPD ใน C3 HTF | {asset} เทียบ {peer} | {tf}\nทิศทาง: {dir_th(d)} (HTF {htf})\nC3 HTF เริ่ม: {fmt(c3_start)}",
+            lstart,
         ))
     return out
 
@@ -294,6 +290,7 @@ def scan_pair(asset, S, P, htf, ltf, now):
         out.append((
             f"CRT|{asset}|{htf}|{hdone.index[-1]}|{dp}",
             f"🔔 CRT {htf} | {asset} | {dir_th(dp)} (C2 ปิดแล้ว)",
+            hdone.index[-1] + pd.Timedelta(minutes=tf_minutes(htf)),
         ))
         out += psp_c3(asset, htf, dp, c1p, hstart, hend, S, P, now)
     return out
@@ -338,20 +335,30 @@ def main():
                 except Exception as e:
                     print("error", asset, htf, ltf, e)
 
-    new_msgs = []
-    for key, msg in candidates:
+    to_send = []
+    saved = 0
+    skipped = 0
+    for key, msg, event_t in candidates:
         if key in sent:
             continue
         sent.add(key)
         sent_list.append(key)
-        new_msgs.append(msg)
+        saved += 1
+        if first_run:
+            continue
+        age_min = (now - event_t).total_seconds() / 60
+        if age_min <= FRESH_MINUTES:
+            to_send.append(msg)
+        else:
+            skipped += 1
 
     if first_run:
-        print(f"รอบแรก: บันทึก {len(new_msgs)} สัญญาณโดยไม่ส่ง")
+        print(f"รอบแรก: บันทึก {saved} สัญญาณโดยไม่ส่ง")
     else:
-        for msg in new_msgs:
-            send_telegram(msg)
-            print(msg.replace("\n", " | "))
+        print(f"ส่ง {len(to_send)} สัญญาณ | ข้ามสัญญาณเก่าเกิน {FRESH_MINUTES} นาที {skipped} รายการ")
+    for msg in to_send:
+        send_telegram(msg)
+        print(msg.replace("\n", " | "))
 
     with open(STATE_FILE, "w") as f:
         json.dump(sent_list[-2000:], f)
