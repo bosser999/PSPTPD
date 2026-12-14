@@ -12,7 +12,7 @@ NY = "America/New_York"
 AGG = {"open": "first", "high": "max", "low": "min", "close": "last"}
 
 # ===== ตั้งค่า =====
-MODE_CRT = False          # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
+MODE_CRT = True          # โหมด CRT + TBS + คอนเฟิร์ม + PSP+TPD ใน C3 ของ HTF
 MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
 FRESH_MINUTES = 10       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
 H4_ANCHORS = [2]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
