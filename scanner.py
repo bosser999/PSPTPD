@@ -288,7 +288,7 @@ def scan_psp_all(asset, S, P, now):
         msg = (
             f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\n"
             f"ทิศทาง TPD: {dir_th(tpd)}\n"
-            f"C2 ปิด: {fmt(c2_t)}\n"
+            f"C2 เปิด: {fmt(c2_t)}\n"
             f"C3 เปิด: {fmt(lstart)}"
             + ctx_line(asset)
         )
