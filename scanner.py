@@ -17,7 +17,7 @@ MODE_CRT = False         # โหมด CRT + TBS + คอนเฟิร์ม 
 MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
 FRESH_MINUTES = 1440       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
 H4_ANCHORS = [2, 1]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
-PSP_TFS = ["M5", "M10", "M15", "M20", "M30", "H1", "H2", "H3", "H4_1", "H4_2", "D1"]
+PSP_TFS = ["M5", "M10", "M15", "M20", "M30", "H1", "H2", "H3", "H4_2", "D1"]
 
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
 DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
@@ -296,7 +296,18 @@ def scan_psp_all(asset, S, P, now):
     return out
 
 
-# ===== แจ้ง PSP ตอน C2 ปิด (ไม่รอ TPD) =====
+def c2_sweep_dir(c1, c2):
+    d = crt_dir(c1, c2)
+    if d:
+        return d
+    if c2["low"] < c1["low"] and c2["high"] <= c1["high"]:
+        return "BULL"
+    if c2["high"] > c1["high"] and c2["low"] >= c1["low"]:
+        return "BEAR"
+    return None
+
+
+# ===== แจ้ง PSP ตอน C2 ปิด (ใส่ TPD ถ้า C3 มีข้อมูลแล้ว) =====
 def scan_psp_c2_close(asset, S, P, now):
     out = []
     peer = PEER[asset]
@@ -304,8 +315,9 @@ def scan_psp_c2_close(asset, S, P, now):
         if S.get(tf) is None or P.get(tf) is None:
             continue
         ldone, lform, lstart = split(S[tf], tf, now)
-        if len(ldone) < 1:
+        if len(ldone) < 2:
             continue
+        c1 = ldone.iloc[-2]
         c2 = ldone.iloc[-1]
         c2_t = ldone.index[-1]
         pdone, _, _ = split(P[tf], tf, now)
@@ -313,14 +325,22 @@ def scan_psp_c2_close(asset, S, P, now):
             continue
         if color(c2) * color(pdone.loc[c2_t]) != -1:
             continue
-        c2_dir = "BULL" if color(c2) == 1 else "BEAR"
+        c2_dir = c2_sweep_dir(c1, c2)
+        if c2_dir is None:
+            continue
         close_t = c2_t + pd.Timedelta(minutes=tf_minutes(tf))
+        tpd_ok = (
+            lform is not None
+            and lstart == close_t
+            and lform["open"] != c1["close"]
+        )
+        tpd_line = "TPD" if tpd_ok else "รอ TPD"
         key = f"PSPC2|{asset}|{tf}|{c2_t}"
         msg = (
             f"🟡 PSP (C2 ปิด) | {asset} เทียบ {peer} | {tf}\n"
             f"ทิศทาง C2: {dir_th(c2_dir)}\n"
             f"C2 ปิด: {fmt(close_t)}\n"
-            f"รอ C3 เปิดเพื่อดู TPD"
+            f"{tpd_line}"
             + ctx_line(asset)
         )
         out.append((key, msg, close_t))
