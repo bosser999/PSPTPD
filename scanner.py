@@ -288,12 +288,23 @@ def scan_psp_all(asset, S, P, now):
         msg = (
             f"🎯 PSP+TPD | {asset} เทียบ {peer} | {tf}\n"
             f"ทิศทาง TPD: {dir_th(tpd)}\n"
-            f"C2 เปิด: {fmt(c2_t)}\n"
+            f"C2 ปิด: {fmt(c2_t)}\n"
             f"C3 เปิด: {fmt(lstart)}"
             + ctx_line(asset)
         )
+        label = signal_label(c2_sweep_dir(c1, c2))
+        if label:
+            msg += f"\nสัญญาณ: {label}"
         out.append((key, msg, lstart))
     return out
+
+
+def signal_label(d):
+    if d == "BULL":
+        return "🟢 BUY"
+    if d == "BEAR":
+        return "🔴 SELL"
+    return ""
 
 
 def c2_sweep_dir(c1, c2):
@@ -343,6 +354,9 @@ def scan_psp_c2_close(asset, S, P, now):
             f"{tpd_line}"
             + ctx_line(asset)
         )
+        label = signal_label(c2_dir)
+        if label:
+            msg += f"\nสัญญาณ: {label}"
         out.append((key, msg, close_t))
     return out
 
@@ -536,3 +550,4 @@ def main():
 
 if __name__ == "__main__":
     main()
+    
