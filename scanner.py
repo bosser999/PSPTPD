@@ -17,7 +17,7 @@ MODE_CRT = False         # โหมด CRT + TBS + คอนเฟิร์ม 
 MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
 FRESH_MINUTES = 1440       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
 H4_ANCHORS = [2, 1]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
-PSP_TFS = ["M3", "M4", "M5", "M6", "M10", "M15", "M20", "M30", "M45", "H1"]
+PSP_TFS = ["M5", "M10", "M15", "M20", "M30", "H1", "H2", "H3", "H4_2", "D1"]
 
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
 DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
@@ -296,6 +296,37 @@ def scan_psp_all(asset, S, P, now):
     return out
 
 
+# ===== แจ้ง PSP ตอน C2 ปิด (ไม่รอ TPD) =====
+def scan_psp_c2_close(asset, S, P, now):
+    out = []
+    peer = PEER[asset]
+    for tf in PSP_TFS:
+        if S.get(tf) is None or P.get(tf) is None:
+            continue
+        ldone, lform, lstart = split(S[tf], tf, now)
+        if len(ldone) < 1:
+            continue
+        c2 = ldone.iloc[-1]
+        c2_t = ldone.index[-1]
+        pdone, _, _ = split(P[tf], tf, now)
+        if c2_t not in pdone.index:
+            continue
+        if color(c2) * color(pdone.loc[c2_t]) != -1:
+            continue
+        c2_dir = "BULL" if color(c2) == 1 else "BEAR"
+        close_t = c2_t + pd.Timedelta(minutes=tf_minutes(tf))
+        key = f"PSPC2|{asset}|{tf}|{c2_t}"
+        msg = (
+            f"🟡 PSP (C2 ปิด) | {asset} เทียบ {peer} | {tf}\n"
+            f"ทิศทาง C2: {dir_th(c2_dir)}\n"
+            f"C2 ปิด: {fmt(close_t)}\n"
+            f"รอ C3 เปิดเพื่อดู TPD"
+            + ctx_line(asset)
+        )
+        out.append((key, msg, close_t))
+    return out
+
+
 # ===== โหมด CRT (ของเดิม) =====
 def crt_c2(asset, htf, ltf, d, c1, c2_start, c2_end, ldone, lform, lstart):
     out = []
@@ -437,6 +468,10 @@ def main():
                 candidates += scan_psp_all(asset, S, P, now)
             except Exception as e:
                 print("error psp_all", asset, e)
+            try:
+                candidates += scan_psp_c2_close(asset, S, P, now)
+            except Exception as e:
+                print("error psp_c2", asset, e)
 
         if MODE_CRT:
             for htf, ltf in PAIRS:
