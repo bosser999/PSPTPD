@@ -17,7 +17,7 @@ MODE_CRT = False         # โหมด CRT + TBS + คอนเฟิร์ม 
 MODE_PSP_ALL = True      # โหมด PSP+TPD ทั้งวัน
 FRESH_MINUTES = 1440       # ส่งเฉพาะสัญญาณที่เกิดภายในกี่นาทีล่าสุด
 H4_ANCHORS = [2, 1]         # 2 = ชุดแรก (เปิด 02/06/10 NY), 1 = ชุดสอง, [2, 1] = ทั้งสองชุด
-PSP_TFS = ["M4", "M5", "M10", "M15", "M20", "M30", "M45", "H1", "H2", "H3", "H4_2", "D1"]
+PSP_TFS = ["M4", "M5", "M10", "M15", "M20", "M30", "M45", "H1", "H2", "H3", "H4_1", "H4_2", "D1"]
 
 RAW_SYMS = {"XAUUSD": "GC=F", "XAGUSD": "SI=F", "GBPUSD": "GBPUSD=X", "EURUSD": "EURUSD=X"}
 DERIVED = {"XAUGBP": ("XAUUSD", "GBPUSD"), "XAUEUR": ("XAUUSD", "EURUSD")}
